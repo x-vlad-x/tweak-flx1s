@@ -19,10 +19,11 @@ integrated service must not be enabled while the standalone one runs.
 """
 import subprocess
 
-from tweak_flx1s.const import SERVICE_OFFLINE_PAUSE
+from tweak_flx1s.const import SERVICE_OFFLINE_PAUSE, SERVICE_RINGTONE
 
 STANDALONE_UNITS = {
     SERVICE_OFFLINE_PAUSE: "offline-pause.service",
+    SERVICE_RINGTONE: "ringtone-volume.service",
 }
 
 STANDALONE_HINT = ("Stop the standalone version before enabling the integrated "

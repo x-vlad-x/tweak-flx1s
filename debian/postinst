@@ -66,7 +66,7 @@ if [ "$1" = "configure" ]; then
             # went on spinning. Only what is already running is restarted,
             # because starting or stopping a service is the app's decision.
             for unit in tweak-flx1s-alarm tweak-flx1s-datamonitor tweak-flx1s-gestures \
-                        tweak-flx1s-offline-pause; do
+                        tweak-flx1s-offline-pause tweak-flx1s-ringtone; do
                 if runuser -u "$TARGET_USER" -- systemctl --user is-active --quiet "$unit.service" 2>/dev/null; then
                     echo "Restarting $unit.service to pick up the new code"
                     runuser -u "$TARGET_USER" -- systemctl --user restart "$unit.service" 2>/dev/null || true

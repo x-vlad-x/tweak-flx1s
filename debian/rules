@@ -8,7 +8,8 @@
 override_dh_installsystemd:
 	dh_installsystemd --no-enable --no-start --name=tweak-flx1s-face-auth
 
-# Offline pause is opt-in: the switch in the app enables it per user.
+# Offline pause and ringtone volume are opt-in: the switches in the app
+# enable them per user.
 override_dh_installsystemduser:
-	dh_installsystemduser -Xtweak-flx1s-offline-pause.service
-	dh_installsystemduser --no-enable tweak-flx1s-offline-pause.service
+	dh_installsystemduser -Xtweak-flx1s-offline-pause.service -Xtweak-flx1s-ringtone.service
+	dh_installsystemduser --no-enable tweak-flx1s-offline-pause.service tweak-flx1s-ringtone.service

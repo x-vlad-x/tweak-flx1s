@@ -29,7 +29,7 @@ from tweak_flx1s.system.sounds import SoundManager
 from tweak_flx1s.gui.dialogs import ExecutionDialog
 from tweak_flx1s.gui.weather_dialog import WeatherDialog
 from tweak_flx1s.core.datamonitor import DataMonitor
-from tweak_flx1s.const import SERVICE_OFFLINE_PAUSE
+from tweak_flx1s.const import SERVICE_OFFLINE_PAUSE, SERVICE_RINGTONE
 from tweak_flx1s.core.standalone import (STANDALONE_HINT, refuse_while_standalone_runs,
                                          standalone_running)
 
@@ -118,6 +118,18 @@ class TweaksPage(Adw.PreferencesPage):
 
         sound_group = Adw.PreferencesGroup(title="Audio")
         self.add(sound_group)
+
+        self._add_service_row(sound_group, "Independent Ringtone Volume",
+                              "Set call volume independently of music and video", SERVICE_RINGTONE,
+                              prepare=refuse_while_standalone_runs(SERVICE_RINGTONE))
+        ringtone_row = Adw.ActionRow(title="Ringtone Volume", subtitle="Adjust volume and test the ringtone")
+        ringtone_button = Gtk.Button(label="Configure", valign=Gtk.Align.CENTER)
+        def open_ringtone(button):
+            from tweak_flx1s.gui.ringtone_dialog import RingtoneDialog
+            RingtoneDialog(self.window).present()
+        ringtone_button.connect("clicked", open_ringtone)
+        ringtone_row.add_suffix(ringtone_button)
+        sound_group.add(ringtone_row)
 
         sound_row = Adw.SwitchRow(title="Custom Sound Theme", subtitle="Use fastflx1 custom sounds")
         sound_row.set_active(self.sounds.is_custom_theme_active())
