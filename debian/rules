@@ -7,3 +7,8 @@
 # it is enabled when that is configured and must stay down otherwise.
 override_dh_installsystemd:
 	dh_installsystemd --no-enable --no-start --name=tweak-flx1s-face-auth
+
+# Offline pause is opt-in: the switch in the app enables it per user.
+override_dh_installsystemduser:
+	dh_installsystemduser -Xtweak-flx1s-offline-pause.service
+	dh_installsystemduser --no-enable tweak-flx1s-offline-pause.service

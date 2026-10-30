@@ -22,6 +22,7 @@ if [ "$1" = "remove" ]; then
             rm -f "$TARGET_HOME/.config/systemd/user/$target.wants/tweak-flx1s-alarm.service"
             rm -f "$TARGET_HOME/.config/systemd/user/$target.wants/tweak-flx1s-gestures.service"
             rm -f "$TARGET_HOME/.config/systemd/user/$target.wants/tweak-flx1s-datamonitor.service"
+            rm -f "$TARGET_HOME/.config/systemd/user/$target.wants/tweak-flx1s-offline-pause.service"
         done
         rm -rf "$TARGET_HOME/.config/systemd/user/tweak-flx1s-gestures.service.d"
 
@@ -51,6 +52,7 @@ if [ "$1" = "remove" ]; then
         echo "Removing configuration files..."
         rm -rf "$TARGET_HOME/.config/tweak-flx1s"
         rm -rf "$TARGET_HOME/.cache/tweak-flx1s"
+        rm -rf "$TARGET_HOME/.local/state/tweak-flx1s"
 
         echo "Tweak-FLX1s cleanup finished."
     fi

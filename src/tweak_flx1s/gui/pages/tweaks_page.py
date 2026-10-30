@@ -29,6 +29,9 @@ from tweak_flx1s.system.sounds import SoundManager
 from tweak_flx1s.gui.dialogs import ExecutionDialog
 from tweak_flx1s.gui.weather_dialog import WeatherDialog
 from tweak_flx1s.core.datamonitor import DataMonitor
+from tweak_flx1s.const import SERVICE_OFFLINE_PAUSE
+from tweak_flx1s.core.standalone import (STANDALONE_HINT, refuse_while_standalone_runs,
+                                         standalone_running)
 
 class BypassDialog(Adw.MessageDialog):
     def __init__(self, parent, callback):
@@ -97,6 +100,18 @@ class TweaksPage(Adw.PreferencesPage):
         self.add(svc_group)
 
         self._add_service_row(svc_group, "Alarm Volume Fix", "Ensure alarm plays at full volume", SERVICE_ALARM)
+
+        self._add_service_row(svc_group, "Offline Pause", "Pause selected apps when internet is unavailable", SERVICE_OFFLINE_PAUSE,
+                              prepare=refuse_while_standalone_runs(SERVICE_OFFLINE_PAUSE))
+        power_row = Adw.ActionRow(title="Offline Pause and Power Tools",
+                                  subtitle="Apps, background services and account synchronization")
+        power_button = Gtk.Button(label="Configure", valign=Gtk.Align.CENTER)
+        def open_power_tools(button):
+            from tweak_flx1s.gui.offline_pause.dialog import OfflinePauseDialog
+            OfflinePauseDialog(self.window).present()
+        power_button.connect("clicked", open_power_tools)
+        power_row.add_suffix(power_button)
+        svc_group.add(power_row)
 
 
         self._build_datamonitor_section()
@@ -253,9 +268,9 @@ class TweaksPage(Adw.PreferencesPage):
         dlg.connect("response", on_response)
         dlg.present()
 
-    def _add_service_row(self, group, title, subtitle, service_name):
+    def _add_service_row(self, group, title, subtitle, service_name, prepare=None):
         row = Adw.SwitchRow(title=title, subtitle=subtitle)
-        row.switch = ServiceSwitch(service_name)
+        row.switch = ServiceSwitch(service_name, prepare=prepare)
         row.handler_id = None
         row.set_active(row.switch.is_on())
 
@@ -287,9 +302,19 @@ class TweaksPage(Adw.PreferencesPage):
             is_on, detail = row.switch.apply(wanted_on)
             if is_on != wanted_on:
                 logger.error(f"{row.switch.unit} {detail}")
+                if wanted_on and standalone_running(row.switch.unit):
+                    GLib.idle_add(self._show_standalone_conflict)
             GLib.idle_add(lambda: self._sync_switch_state(row, is_on))
 
         threading.Thread(target=run_tweak_service_toggle, daemon=True).start()
+
+    def _show_standalone_conflict(self):
+        dialog = Adw.MessageDialog(transient_for=self.window,
+                                   heading="Standalone Service Is Running",
+                                   body=STANDALONE_HINT)
+        dialog.add_response("ok", "OK")
+        dialog.present()
+        return False
 
     def _on_sound_toggled(self, row, param):
         active = row.get_active()
