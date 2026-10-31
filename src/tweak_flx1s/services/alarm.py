@@ -79,11 +79,31 @@ class AlarmMonitor:
             stdout_pipe = self.subprocess.get_stdout_pipe()
             self.data_input_stream = Gio.DataInputStream.new(stdout_pipe)
 
+            self.subprocess.wait_async(self.cancellable, self._on_subprocess_exited)
             self._read_line()
 
         except Exception as e:
             logger.error(f"Failed to start dbus-monitor: {e}")
             self._on_quit()
+
+    def _on_subprocess_exited(self, source, result):
+        """Stops when dbus-monitor is gone, whatever took it.
+
+        The read side is not a reliable death notice: a stream left at end
+        of file without the read being re-armed spins the main loop at a
+        full core, which starves the session the alarm fix runs in. Waiting
+        on the child itself notices every exit, including a kill, and the
+        unit restarts us.
+        """
+        try:
+            source.wait_finish(result)
+        except GLib.Error as e:
+            if e.code == Gio.IOErrorEnum.CANCELLED:
+                return
+            logger.error(f"Failed to wait for dbus-monitor: {e}")
+
+        logger.warning("dbus-monitor exited, stopping so the unit restarts us")
+        self._on_quit()
 
     def _read_line(self):
         """Reads a line asynchronously from the subprocess stdout."""
