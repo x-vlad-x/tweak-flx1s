@@ -373,6 +373,7 @@ class TweaksPage(Adw.PreferencesPage):
             is_active = self._is_service_active_and_enabled(SERVICE_DATAMONITOR)
             gsm_names = self.dm.list_gsm_connections()
             def apply_initial_state():
+                self._reconcile_dm_enabled_with_service(is_active)
                 self.dm_switch.set_active(is_active)
                 handler_id = self.dm_switch.connect("notify::active", lambda r, p: GLib.idle_add(lambda: self._on_dm_toggled(r) or False))
                 self.dm_switch.handler_id = handler_id
@@ -819,6 +820,25 @@ class TweaksPage(Adw.PreferencesPage):
                 logger.error(f"Failed to disable bypass: {e}")
                 GLib.idle_add(lambda: self.dm_group.set_sensitive(True))
         threading.Thread(target=run_disable_bypass, daemon=True).start()
+
+    def _reconcile_dm_enabled_with_service(self, is_active):
+        """Makes the config agree with the service before anything is drawn.
+
+        The switch shows whether the service is enabled and running, while
+        every row below it and the daemon's own enforcement gate read
+        config "enabled". Nothing kept the two in step across a restart, so
+        a service that came back on its own (Restart=on-failure) after a
+        failed start had written "enabled" false left the switch on, the
+        rows hidden and no limits enforced. The service is the state the
+        user can see, so it wins.
+        """
+        try:
+            self.dm.config.load()
+            if self.dm.config.get("enabled", False) != is_active:
+                logger.warning(f"Data monitor config disagreed with the service; adopting enabled={is_active}.")
+                self.dm.config.set("enabled", is_active)
+        except Exception as e:
+            logger.error(f"Failed to reconcile data monitor state: {e}")
 
     def _update_dm_ui_state(self):
         active = self.dm.config.get("enabled", False)
