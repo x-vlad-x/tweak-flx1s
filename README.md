@@ -21,7 +21,6 @@ Manage core system components, packages, and security settings.
 *   **Applications:**
     *   **Squeekboard:** Install or remove the on-screen keyboard.
     *   **FLX1s-Bat-Mon:** Install a custom battery monitor utility.
-    *   **Telephony:** Install/Remove the alternative Telephony stack (replacing Calls/Chatty).
     *   **Branchy:** Install/Remove the experimental "Branchy" app store. (This is not something what Furilabs will support so do it on your own risk!)
     *   **DebUI:** Install/Remove the Debian Package Installer UI.
 *   **Security:**

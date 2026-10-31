@@ -27,7 +27,6 @@ except ImportError:
 
 from tweak_flx1s.system.package_manager import PackageManager
 from tweak_flx1s.system.keyboard import KeyboardManager
-from tweak_flx1s.system.telephony import TelephonyManager
 from tweak_flx1s.system.bat_mon import BatMonManager
 from tweak_flx1s.system.pam import PamManager
 from tweak_flx1s.system.debui import DebUiManager
@@ -41,7 +40,7 @@ BUILD_DEPS_TWEAK = "git build-essential debhelper dh-python python3-setuptools p
 class SystemPage(Adw.PreferencesPage):
     """
     Page for system-level settings.
-    Includes: Keyboard, Environment, Updates, Security, Bat-Mon, Telephony, Wofi.
+    Includes: Keyboard, Environment, Updates, Applications, Security.
     """
     def __init__(self, window, **kwargs):
         self._ignore_short_pass_toggle = False
@@ -49,7 +48,6 @@ class SystemPage(Adw.PreferencesPage):
         self.window = window
         self.pkg_mgr = PackageManager()
         self.kbd_mgr = KeyboardManager()
-        self.telephony_mgr = TelephonyManager()
         self.bat_mgr = BatMonManager()
         self.pam_mgr = PamManager()
         self.debui_mgr = DebUiManager()
@@ -151,19 +149,6 @@ class SystemPage(Adw.PreferencesPage):
         self.bat_btn.connect("clicked", lambda b: GLib.idle_add(lambda: self._on_bat_mon_clicked(b) or False))
         bat_row.add_suffix(self.bat_btn)
         self._refresh_bat_mon()
-
-        self.telephony_row = Adw.ActionRow(title="Telephony", subtitle="Alternative Phone and Messages App")
-        self.telephony_row.set_title_lines(0)
-        self.telephony_row.set_subtitle_lines(0)
-        app_group.add(self.telephony_row)
-
-        self.telephony_update_btn = self.create_update_btn("furios-app-telephony", "https://gitlab.com/Alaraajavamma/telephony")
-        self.telephony_row.add_suffix(self.telephony_update_btn)
-
-        self.telephony_btn = Gtk.Button(valign=Gtk.Align.CENTER)
-        self.telephony_btn.connect("clicked", lambda b: GLib.idle_add(lambda: self._on_telephony_clicked(b) or False))
-        self.telephony_row.add_suffix(self.telephony_btn)
-        self._refresh_telephony()
 
         branchy_row = Adw.ActionRow(title="Branchy App Store")
         branchy_row.set_title_lines(0)
@@ -472,48 +457,6 @@ class SystemPage(Adw.PreferencesPage):
         except Exception as e:
             logger.error(f"Failed to handle FP click: {e}")
 
-    def _refresh_telephony(self):
-        try:
-            installed = self.telephony_mgr.check_installed()
-            if installed:
-                self.telephony_btn.set_label("Remove")
-                self.telephony_btn.add_css_class("destructive-action")
-                self.telephony_btn.remove_css_class("suggested-action")
-                self.telephony_row.set_subtitle("Installed")
-                self.telephony_update_btn.set_visible(True)
-            else:
-                self.telephony_btn.set_label("Install")
-                self.telephony_btn.add_css_class("suggested-action")
-                self.telephony_btn.remove_css_class("destructive-action")
-                self.telephony_row.set_subtitle("Alternative Phone and Messages App")
-                self.telephony_update_btn.set_visible(False)
-        except Exception as e:
-            logger.error(f"Failed to refresh Telephony status: {e}")
-
-    def _on_telephony_clicked(self, btn):
-        try:
-            installed = self.telephony_mgr.check_installed()
-            if installed:
-                logger.info("Removing Telephony")
-                cmd = self.telephony_mgr.get_uninstall_root_cmd()
-                def on_finish(success):
-                    if success:
-                        try:
-                            self.telephony_mgr.finish_uninstall()
-                        except Exception as e:
-                            logger.error(f"Finish uninstall failed: {e}")
-                        self._refresh_telephony()
-                dlg = ExecutionDialog(self.window, "Removing Telephony", cmd, as_root=True, on_finish=on_finish)
-                dlg.present()
-            else:
-                logger.info("Installing Telephony")
-                try:
-                    self._perform_update("furios-app-telephony", "https://gitlab.com/Alaraajavamma/telephony", False)
-                except Exception as e:
-                    logger.error(f"Install setup failed: {e}")
-        except Exception as e:
-            logger.error(f"Failed to handle Telephony click: {e}")
-
     def _refresh_branchy(self):
         try:
             installed = self.pkg_mgr.check_package_installed("furios-app-branchy")
@@ -637,19 +580,8 @@ class SystemPage(Adw.PreferencesPage):
 
     def _perform_update(self, package_name, repo_url, is_self_update):
         deps = ""
-        post_root = ""
-        post_user = ""
-        pre_user = ""
-        pre_build = ""
 
-        if package_name == "furios-app-telephony":
-             deps = self.telephony_mgr.get_build_deps()
-             post_root = self.telephony_mgr.get_post_install_root_cmd()
-             post_user = self.telephony_mgr.get_post_install_user_cmd()
-             pre_user = self.telephony_mgr.get_pre_install_user_cmd()
-             pre_build = self.telephony_mgr.get_pre_build_cmd()
-             logger.info(f"Telephony install mode: {self.telephony_mgr.active_mode()}")
-        elif package_name == "debui":
+        if package_name == "debui":
              deps = self.debui_mgr.get_build_deps()
         elif package_name == "flx1s-bat-mon":
              deps = self.bat_mgr.get_build_deps()
@@ -660,7 +592,7 @@ class SystemPage(Adw.PreferencesPage):
              logger.warning(f"No build dependencies found for {package_name}, using default.")
              deps = "git build-essential debhelper dh-python python3-all python3-setuptools pybuild-plugin-pyproject"
 
-        success = self.update_mgr.launch_updater(package_name, repo_url, deps, is_self_update, post_root, post_user, pre_user, pre_build)
+        success = self.update_mgr.launch_updater(package_name, repo_url, deps, is_self_update)
 
         if success:
              logger.info(f"Updater launched for {package_name}")
