@@ -42,6 +42,9 @@ if [ "$1" = "remove" ]; then
         echo "Tweak-FLX1s cleanup finished."
     fi
 
+    echo "Removing face authentication PAM service..."
+    rm -f /etc/pam.d/face
+
     echo "Restoring PAM configuration if backups exist..."
     PAM_FILES=("sudo" "polkit-1" "biomd" "common-password")
     for file in "${PAM_FILES[@]}"; do

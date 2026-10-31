@@ -27,6 +27,7 @@ Manage core system components, packages, and security settings.
     *   **Short Passwords:** Enable support for 1-character passwords (modifies PAM).
     *   **Change Password:** GUI to change the current user's password.
     *   **Fingerprint Authentication:** Configure PAM to support the FLX1 fingerprint sensor. (Disabled if device is FLX1s since there is no fingerprint sensor)
+    *   **Face Authentication:** Unlock `sudo` and polkit prompts with the face enrolled in Settings, on both FLX1 and FLX1s. Can be enabled alongside or instead of the fingerprint; the password always stays available.
 
 ### 2. Tweaks
 Customize the look, feel, and background behavior of your device.

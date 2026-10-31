@@ -29,6 +29,7 @@ from tweak_flx1s.system.package_manager import PackageManager
 from tweak_flx1s.system.keyboard import KeyboardManager
 from tweak_flx1s.system.bat_mon import BatMonManager
 from tweak_flx1s.system.pam import PamManager
+from tweak_flx1s.system.face import FaceManager
 from tweak_flx1s.system.debui import DebUiManager
 from tweak_flx1s.system.update_manager import UpdateManager
 import threading
@@ -50,6 +51,7 @@ class SystemPage(Adw.PreferencesPage):
         self.kbd_mgr = KeyboardManager()
         self.bat_mgr = BatMonManager()
         self.pam_mgr = PamManager()
+        self.face_mgr = FaceManager()
         self.debui_mgr = DebUiManager()
         self.update_mgr = UpdateManager()
 
@@ -217,6 +219,18 @@ class SystemPage(Adw.PreferencesPage):
             self.fp_btn.connect("clicked", lambda x: GLib.idle_add(lambda: self._on_fp_clicked() or False))
             self.fp_row.add_suffix(self.fp_btn)
             self._refresh_fp_ui()
+
+        if self.face_mgr.check_face_supported():
+            self.face_row = Adw.ActionRow(title="Face Authentication")
+            self.face_row.set_title_lines(0)
+            self.face_row.set_subtitle_lines(0)
+            sec_group.add(self.face_row)
+
+            self.face_btn = Gtk.Button(label="Enable")
+            self.face_btn.set_valign(Gtk.Align.CENTER)
+            self.face_btn.connect("clicked", lambda x: GLib.idle_add(lambda: self._on_face_clicked() or False))
+            self.face_row.add_suffix(self.face_btn)
+            self._refresh_face_ui()
 
     def _update_kbd_subtitle(self):
         try:
@@ -414,6 +428,46 @@ class SystemPage(Adw.PreferencesPage):
                 self._perform_update("flx1s-bat-mon", "https://gitlab.com/Alaraajavamma/flx1s-bat-mon", False)
         except Exception as e:
             logger.error(f"Failed to handle bat mon click: {e}")
+
+    def _refresh_face_ui(self):
+        try:
+            enrolled = self.face_mgr.check_face_enrolled()
+            enabled = self.pam_mgr.check_face_status()
+            self.face_btn.set_sensitive(enrolled or enabled)
+            if enabled:
+                self.face_btn.set_label("Remove")
+                self.face_btn.add_css_class("destructive-action")
+                self.face_btn.remove_css_class("suggested-action")
+                self.face_row.set_subtitle("Unlock sudo and polkit prompts with your face")
+            elif enrolled:
+                self.face_btn.set_label("Enable")
+                self.face_btn.add_css_class("suggested-action")
+                self.face_btn.remove_css_class("destructive-action")
+                self.face_row.set_subtitle("Use your face instead of the password for sudo and polkit")
+            else:
+                self.face_btn.set_label("Enable")
+                self.face_row.set_subtitle("Enroll a face in Settings first")
+        except Exception as e:
+            logger.error(f"Failed to refresh Face UI: {e}")
+
+    def _on_face_clicked(self):
+        try:
+            enabled = self.pam_mgr.check_face_status()
+            if enabled:
+                cmd = "python3 -c \"from tweak_flx1s.system.pam import PamManager; print(PamManager().remove_face_configuration())\""
+                title = "Removing Face Authentication"
+            else:
+                cmd = "python3 -c \"from tweak_flx1s.system.pam import PamManager; print(PamManager().configure_face())\""
+                title = "Configuring Face Authentication"
+
+            def on_finish(success):
+                if success:
+                    self._refresh_face_ui()
+
+            dlg = ExecutionDialog(self.window, title, cmd, as_root=True, on_finish=on_finish)
+            dlg.present()
+        except Exception as e:
+            logger.error(f"Failed to handle Face click: {e}")
 
     def _refresh_fp_ui(self):
         try:

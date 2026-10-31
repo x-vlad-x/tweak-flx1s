@@ -1,0 +1,234 @@
+#!/usr/bin/env python3
+# Copyright (C) 2026 alaraajavamma aki@urheiluaki.fi
+#
+# This program is free software: you can redistribute it and/or modify
+# it under the terms of the GNU General Public License as published by
+# the Free Software Foundation, either version 3 of the License, or
+# (at your option) any later version.
+#
+# This program is distributed in the hope that it will be useful,
+# but WITHOUT ANY WARRANTY; without even the implied warranty of
+# MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
+# GNU General Public License for more details.
+#
+# You should have received a copy of the GNU General Public License
+# along with this program.  If not, see <https://www.gnu.org/licenses/>.
+
+"""Authenticates the enrolled face through biomd, for PAM via pam_exec.
+
+Exits 0 once biomd reports RECOGNIZED and 1 on anything else, so it can sit
+in a pam_parallel stack beside the fingerprint and password modules.
+
+biomd runs the face models but never opens the camera: it waits for frames
+submitted to a Face agent, which is what biomd-session does for the
+lockscreen. This is that frame pump for an authentication prompt. The agent
+is handed back on the way out so the lockscreen keeps working.
+
+Frames must be described with the size the pipeline actually negotiated.
+video-direction=auto rotates the camera's landscape frame to 480x640, and a
+rotated frame described as 640x480 reaches biomd as sheared pixels: the face
+detector finds nothing, or finds a sideways face the anti-spoof model scores
+far below its 0.998 threshold, which surfaces as NOT_RECOGNIZED rather than
+as any kind of error.
+"""
+
+import os
+import pwd
+import syslog
+import sys
+
+import gi
+
+gi.require_version("Gst", "1.0")
+from gi.repository import Gio, GLib, Gst
+
+BUS_NAME = "io.FuriOS.Biomd"
+FACE_PATH = "/io/FuriOS/Biomd/Face"
+FACE_IFACE = "io.FuriOS.Biomd.Face"
+AGENT_IFACE = "io.FuriOS.Biomd.Face.Agent"
+
+PIPELINE = ("droidcamsrc camera_device=1 mode=2 ! "
+            "queue max-size-buffers=1 leaky=downstream ! "
+            "video/x-raw, width=640, height=480 ! videoconvert ! "
+            "videoflip video-direction=auto ! video/x-raw, format=BGR ! "
+            "appsink name=appsink max-buffers=1 drop=true emit-signals=true sync=false")
+
+CHANNELS = 3
+FORMAT_BGR = 0
+STATE_RECOGNIZED = 5
+TIMEOUT_SECONDS = 10
+CALL_TIMEOUT_MS = 5000
+
+OWNER_UID = 32011
+
+
+def log(message):
+    """Reports to the journal, the only output a PAM helper has."""
+    syslog.syslog(syslog.LOG_AUTH | syslog.LOG_INFO, message)
+
+
+def is_owner_being_authenticated():
+    """Answers whether PAM is authenticating the user the face belongs to.
+
+    biomd holds one enrolled face for the device owner, so letting any other
+    account authenticate with it would hand that account the owner's face as
+    a credential.
+    """
+    name = os.environ.get("PAM_USER", "")
+    if not name:
+        log("no PAM_USER in the environment")
+        return False
+    try:
+        return pwd.getpwnam(name).pw_uid == OWNER_UID
+    except KeyError:
+        log(f"unknown PAM_USER {name}")
+        return False
+
+
+def call(bus, path, iface, method, args=None, reply=None):
+    """Calls a biomd method and returns the unpacked reply, or None on error."""
+    try:
+        res = bus.call_sync(BUS_NAME, path, iface, method, args,
+                            GLib.VariantType(reply) if reply else None,
+                            Gio.DBusCallFlags.NONE, CALL_TIMEOUT_MS, None)
+        return res.unpack() if res else None
+    except GLib.Error as e:
+        log(f"{iface}.{method} failed: {e.message}")
+        return None
+
+
+def read_prop(bus, path, iface, name):
+    """Reads one property, returning None when it cannot be read."""
+    out = call(bus, path, "org.freedesktop.DBus.Properties", "Get",
+               GLib.Variant("(ss)", (iface, name)), "(v)")
+    return out[0] if out else None
+
+
+def submit_frame(bus, agent_path, data, width, height):
+    """Submits one BGR frame over a memfd, returning whether it was accepted."""
+    fd = os.memfd_create("face-frame")
+    try:
+        os.write(fd, data)
+        os.lseek(fd, 0, os.SEEK_SET)
+        fd_list = Gio.UnixFDList.new_from_array([os.dup(fd)])
+        res, _ = bus.call_with_unix_fd_list_sync(
+            BUS_NAME, agent_path, AGENT_IFACE, "SubmitFrame",
+            GLib.Variant("(hiiiu)", (0, width, height, CHANNELS, FORMAT_BGR)),
+            GLib.VariantType("(b)"), Gio.DBusCallFlags.NONE,
+            CALL_TIMEOUT_MS, fd_list, None)
+        return res.unpack()[0]
+    except GLib.Error as e:
+        log(f"SubmitFrame failed: {e.message}")
+        return False
+    finally:
+        os.close(fd)
+
+
+def claim_recognition_agent(bus, agent_path):
+    """Registers our agent, taking the registration over if biomd holds one.
+
+    biomd keeps a single recognition agent and only that agent may run.
+    biomd-session releases its own while the session is unlocked, which is
+    when an authentication prompt appears, so there is usually nothing to
+    take over; when there is, it reacquires once we unregister.
+    """
+    out = call(bus, FACE_PATH, FACE_IFACE, "RegisterRecognitionAgent",
+               GLib.Variant("(o)", (agent_path,)), "(b)")
+    if out and out[0]:
+        return True
+    call(bus, FACE_PATH, FACE_IFACE, "UnregisterRecognitionAgent", None, "(b)")
+    out = call(bus, FACE_PATH, FACE_IFACE, "RegisterRecognitionAgent",
+               GLib.Variant("(o)", (agent_path,)), "(b)")
+    return bool(out and out[0])
+
+
+def recognize(bus, agent_path):
+    """Pumps camera frames until biomd recognizes the face or time runs out."""
+    pipeline = Gst.parse_launch(PIPELINE)
+    sink = pipeline.get_by_name("appsink")
+    loop = GLib.MainLoop()
+    result = {"recognized": False}
+
+    def on_state(conn, sender, path, iface, signal, params, user_data=None):
+        if params.unpack()[0] == STATE_RECOGNIZED:
+            result["recognized"] = True
+            loop.quit()
+
+    subscription = bus.signal_subscribe(
+        None, AGENT_IFACE, "RecognitionStateChanged", agent_path, None,
+        Gio.DBusSignalFlags.NONE, on_state, None)
+
+    def on_sample(_sink):
+        sample = _sink.emit("pull-sample")
+        if not sample:
+            return Gst.FlowReturn.OK
+        caps = sample.get_caps().get_structure(0)
+        ok, info = sample.get_buffer().map(Gst.MapFlags.READ)
+        if ok:
+            data = bytes(info.data)
+            sample.get_buffer().unmap(info)
+            submit_frame(bus, agent_path, data,
+                         caps.get_value("width"), caps.get_value("height"))
+        return Gst.FlowReturn.OK
+
+    sink.connect("new-sample", on_sample)
+    try:
+        if pipeline.set_state(Gst.State.PLAYING) == Gst.StateChangeReturn.FAILURE:
+            log("camera pipeline refused to start")
+            return False
+        GLib.timeout_add_seconds(TIMEOUT_SECONDS, lambda: (loop.quit(), False)[1])
+        loop.run()
+    finally:
+        pipeline.set_state(Gst.State.NULL)
+        bus.signal_unsubscribe(subscription)
+
+    return result["recognized"]
+
+
+def main():
+    if not is_owner_being_authenticated():
+        return 1
+
+    try:
+        Gst.init(None)
+        bus = Gio.bus_get_sync(Gio.BusType.SYSTEM, None)
+    except GLib.Error as e:
+        log(f"cannot reach the system bus: {e.message}")
+        return 1
+
+    if not read_prop(bus, FACE_PATH, FACE_IFACE, "FaceEnrolled"):
+        log("no face is enrolled")
+        return 1
+
+    out = call(bus, FACE_PATH, FACE_IFACE, "CreateAgent", None, "(o)")
+    if not out:
+        return 1
+    agent_path = out[0]
+
+    try:
+        if not claim_recognition_agent(bus, agent_path):
+            log("could not claim the recognition agent")
+            return 1
+        started = call(bus, agent_path, AGENT_IFACE, "StartRecognition", None, "(b)")
+        if not (started and started[0]):
+            log("biomd refused to start recognition")
+            return 1
+        if recognize(bus, agent_path):
+            log("face recognized")
+            return 0
+        log(f"no match within {TIMEOUT_SECONDS}s")
+        return 1
+    finally:
+        call(bus, agent_path, AGENT_IFACE, "Cancel", None, "(b)")
+        call(bus, FACE_PATH, FACE_IFACE, "UnregisterRecognitionAgent", None, "(b)")
+        call(bus, FACE_PATH, FACE_IFACE, "DestroyAgent",
+             GLib.Variant("(o)", (agent_path,)), "(b)")
+
+
+if __name__ == "__main__":
+    syslog.openlog("tweak-flx1s-face-auth")
+    try:
+        sys.exit(main())
+    except Exception as e:
+        log(f"unexpected failure: {e}")
+        sys.exit(1)

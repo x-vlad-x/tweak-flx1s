@@ -30,15 +30,22 @@ class PamManager:
         "biomd": "/etc/pam.d/biomd"
     }
 
-    SUDO_CONTENT = """#%PAM-1.0
-auth    sufficient pam_parallel.so debug { "mode": "One", "modules": {"biomd": " 🫆 ", "login": " 🔐 "} }
+    FACE_PAM_FILE = "/etc/pam.d/face"
+
+    FINGERPRINT = "biomd"
+    FACE = "face"
+
+    MODULE_LABELS = {FINGERPRINT: " 🫆 ", FACE: " 🙂 ", "login": " 🔐 "}
+
+    SUDO_TEMPLATE = """#%PAM-1.0
+{parallel}
 @include common-auth
 @include common-account
 @include common-session-noninteractive
 """
 
-    POLKIT_CONTENT = """#%PAM-1.0
-auth    sufficient pam_parallel.so debug { "mode": "One", "modules": {"biomd": " 🫆 ", "login": " 🔐 "} }
+    POLKIT_TEMPLATE = """#%PAM-1.0
+{parallel}
 @include common-auth
 @include common-account
 @include common-password
@@ -50,6 +57,26 @@ session         required    pam_env.so readenv=1 envfile=/etc/default/locale use
     BIOMD_CONTENT = """auth    requisite       pam_biomd.so debug
 account required        pam_permit.so
 """
+
+    # pam_exec never speaks through the PAM conversation, so pam_parallel has
+    # nothing to label this module with and the user is left looking at a
+    # prompt that never mentions the camera. pam_echo supplies that line.
+    FACE_CONTENT = """auth    optional        pam_echo.so Look at the camera...
+auth    requisite       pam_exec.so quiet /usr/bin/tweak-flx1s-face-auth
+account required        pam_permit.so
+"""
+
+    def build_parallel_line(self, biometrics):
+        """Returns the pam_parallel line offering these biometrics and a password.
+
+        Both biometrics live in one line, so enabling or disabling either one
+        means rewriting it from the whole set rather than editing it in place.
+        """
+        names = [name for name in (self.FINGERPRINT, self.FACE) if name in biometrics]
+        names.append("login")
+        modules = ", ".join(f'"{name}": "{self.MODULE_LABELS[name]}"' for name in names)
+        return ('auth    sufficient pam_parallel.so debug '
+                '{ "mode": "One", "modules": {' + modules + '} }')
 
     COMMON_PASSWORD_BLOCK = """# /etc/pam.d/common-password - password-related modules common to all services
 #
@@ -86,26 +113,44 @@ password  optional  pam_gnome_keyring.so
 # end of pam-auth-update config
 """
 
-    def configure_fingerprint(self):
-        """
-        Configures fingerprint authentication for FuriPhoneFLX1.
-        Installs packages and updates PAM files.
-        """
-        model = get_device_model()
-        if model != "FuriPhoneFLX1":
-            logger.warning(f"Fingerprint configuration not supported on {model}")
-            return "Operation not supported on this device."
-
-        logger.info("Configuring Fingerprint Authentication...")
-
-        logger.info("Installing required packages...")
+    def enabled_biometrics(self):
+        """Returns the biometrics the current sudo stack offers."""
         try:
-            run_command(["apt-get", "install", "-y", "libpam-parallel", "libpam-biomd"])
+            with open(self.PAM_FILES["sudo"], "r") as f:
+                content = f.read()
+        except Exception as e:
+            logger.error(f"Failed to read sudo PAM configuration: {e}")
+            return set()
+
+        if "pam_parallel.so" not in content:
+            return set()
+        return {name for name in (self.FINGERPRINT, self.FACE)
+                if f'"{name}"' in content}
+
+    def apply_biometrics(self, biometrics):
+        """Rewrites the sudo and polkit stacks to offer exactly these biometrics."""
+        if not biometrics:
+            return self.restore_pam_backups()
+
+        logger.info(f"Configuring biometric authentication: {sorted(biometrics)}")
+        packages = ["libpam-parallel"]
+        if self.FINGERPRINT in biometrics:
+            packages.append("libpam-biomd")
+        try:
+            run_command(["apt-get", "install", "-y"] + packages)
         except Exception as e:
             logger.error(f"Failed to install packages: {e}")
             return f"Failed to install packages: {e}"
 
-        for name, path in self.PAM_FILES.items():
+        parallel = self.build_parallel_line(biometrics)
+        contents = {
+            self.PAM_FILES["sudo"]: self.SUDO_TEMPLATE.format(parallel=parallel),
+            self.PAM_FILES["polkit-1"]: self.POLKIT_TEMPLATE.format(parallel=parallel),
+        }
+        if self.FINGERPRINT in biometrics:
+            contents[self.PAM_FILES["biomd"]] = self.BIOMD_CONTENT
+
+        for path, content in contents.items():
             try:
                 # Never overwrite an existing backup: on a re-run the current
                 # file is already our modified version, and copying it over
@@ -114,11 +159,6 @@ password  optional  pam_gnome_keyring.so
                     shutil.copy2(path, f"{path}.bak")
                     logger.info(f"Backed up {path}")
 
-                content = ""
-                if name == "sudo": content = self.SUDO_CONTENT
-                elif name == "polkit-1": content = self.POLKIT_CONTENT
-                elif name == "biomd": content = self.BIOMD_CONTENT
-
                 with open(path, "w") as f:
                     f.write(content)
                 logger.info(f"Updated {path}")
@@ -126,20 +166,25 @@ password  optional  pam_gnome_keyring.so
                 logger.error(f"Failed to update {path}: {e}")
                 return f"Failed to update {path}: {e}"
 
-        return "Fingerprint authentication configured successfully."
-
-    def check_fingerprint_status(self):
-        """Checks if fingerprint is configured in PAM."""
+        # /etc/pam.d/face is ours alone, so it is written and dropped outright
+        # rather than backed up and restored like the distro's own files.
         try:
-            with open("/etc/pam.d/sudo", "r") as f:
-                content = f.read()
-                return "pam_parallel.so" in content
-        except Exception:
-            return False
+            if self.FACE in biometrics:
+                with open(self.FACE_PAM_FILE, "w") as f:
+                    f.write(self.FACE_CONTENT)
+                logger.info(f"Updated {self.FACE_PAM_FILE}")
+            elif os.path.exists(self.FACE_PAM_FILE):
+                os.remove(self.FACE_PAM_FILE)
+                logger.info(f"Removed {self.FACE_PAM_FILE}")
+        except Exception as e:
+            logger.error(f"Failed to update {self.FACE_PAM_FILE}: {e}")
+            return f"Failed to update {self.FACE_PAM_FILE}: {e}"
 
-    def remove_fingerprint_configuration(self):
-        """Restores PAM configuration to defaults (removes fingerprint)."""
-        logger.info("Removing Fingerprint Authentication...")
+        return "Biometric authentication configured successfully."
+
+    def restore_pam_backups(self):
+        """Restores the stock PAM files, leaving no biometric configured."""
+        logger.info("Removing biometric authentication...")
         for name, path in self.PAM_FILES.items():
             backup = f"{path}.bak"
             if os.path.exists(backup):
@@ -156,7 +201,43 @@ password  optional  pam_gnome_keyring.so
             else:
                 logger.warning(f"No backup found for {path}, cannot safely restore.")
 
-        return "Fingerprint configuration removed (restored backups)."
+        try:
+            if os.path.exists(self.FACE_PAM_FILE):
+                os.remove(self.FACE_PAM_FILE)
+                logger.info(f"Removed {self.FACE_PAM_FILE}")
+        except Exception as e:
+            logger.error(f"Failed to remove {self.FACE_PAM_FILE}: {e}")
+
+        return "Biometric configuration removed (restored backups)."
+
+    def configure_fingerprint(self):
+        """Adds fingerprint to the authentication stack, keeping face if enabled."""
+        model = get_device_model()
+        if model != "FuriPhoneFLX1":
+            logger.warning(f"Fingerprint configuration not supported on {model}")
+            return "Operation not supported on this device."
+
+        return self.apply_biometrics(self.enabled_biometrics() | {self.FINGERPRINT})
+
+    def remove_fingerprint_configuration(self):
+        """Drops fingerprint from the authentication stack, keeping face if enabled."""
+        return self.apply_biometrics(self.enabled_biometrics() - {self.FINGERPRINT})
+
+    def check_fingerprint_status(self):
+        """Checks if fingerprint is configured in PAM."""
+        return self.FINGERPRINT in self.enabled_biometrics()
+
+    def configure_face(self):
+        """Adds face to the authentication stack, keeping fingerprint if enabled."""
+        return self.apply_biometrics(self.enabled_biometrics() | {self.FACE})
+
+    def remove_face_configuration(self):
+        """Drops face from the authentication stack, keeping fingerprint if enabled."""
+        return self.apply_biometrics(self.enabled_biometrics() - {self.FACE})
+
+    def check_face_status(self):
+        """Checks if face authentication is configured in PAM."""
+        return self.FACE in self.enabled_biometrics()
 
     def enable_short_passwords(self, length=1):
         """
