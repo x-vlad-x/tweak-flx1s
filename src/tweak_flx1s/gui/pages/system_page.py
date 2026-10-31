@@ -241,7 +241,6 @@ class SystemPage(Adw.PreferencesPage):
                 def on_finish(success):
                     if success:
                         self._update_kbd_subtitle()
-                        self.kbd_mgr.configure_osk_service(path)
                         restart_cmd = "systemctl --user daemon-reload && systemctl --user restart mobi.phosh.OSK.service && systemctl --user status mobi.phosh.OSK.service --no-pager"
                         try:
                             logger.info("Restarting keyboard service")
@@ -275,7 +274,6 @@ class SystemPage(Adw.PreferencesPage):
 
     def _refresh_squeekboard_ui(self):
         try:
-            self.kbd_mgr.drop_orphan_override()
             installed = self.kbd_mgr.check_squeekboard_installed()
             if installed:
                 self.sq_btn.set_label("Remove")
@@ -298,13 +296,7 @@ class SystemPage(Adw.PreferencesPage):
             if installed:
                 logger.info("Removing Squeekboard")
                 cmd = self.kbd_mgr.get_remove_cmd()
-
-                def on_finish(success):
-                    if success:
-                        self.kbd_mgr.configure_osk_service("stevia")
-                    self._refresh_squeekboard_ui()
-
-                dlg = ExecutionDialog(self.window, "Removing Squeekboard", cmd, as_root=True, on_finish=on_finish)
+                dlg = ExecutionDialog(self.window, "Removing Squeekboard", cmd, as_root=True, on_finish=lambda s: self._refresh_squeekboard_ui())
                 dlg.present()
             else:
                 logger.info("Installing Squeekboard")

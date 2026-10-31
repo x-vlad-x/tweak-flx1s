@@ -24,7 +24,6 @@ class KeyboardManager:
 
     def __init__(self):
         self.SQUEEKBOARD_DIR = os.path.join(HOME_DIR, ".local/share/squeekboard")
-        self.OSK_OVERRIDE = os.path.join(HOME_DIR, ".config/systemd/user/mobi.phosh.OSK.service")
         self.APP_SHARE_DIR = "/usr/share/tweak-flx1s"
         if not os.path.exists(self.APP_SHARE_DIR):
              self.APP_SHARE_DIR = os.path.abspath(os.path.join(os.path.dirname(__file__), "../../../data/share"))
@@ -47,15 +46,8 @@ class KeyboardManager:
             return False
 
     def get_install_cmd(self):
-        """Returns command to install squeekboard.
-
-        A helper carries this rather than apt alone, because squeekboard
-        wants a gnome-desktop library whose only package caps
-        gnome-desktop3-data below what FuriOS ships. The helper installs
-        the plain way first and only rebuilds the library when apt says
-        it cannot.
-        """
-        return "tweak-flx1s-install-squeekboard"
+        """Returns command to install squeekboard."""
+        return "apt install -y squeekboard"
 
     def get_remove_cmd(self):
         """Returns command to remove squeekboard and reset alternative."""
@@ -125,59 +117,6 @@ class KeyboardManager:
         """Returns the command to set the keyboard."""
         logger.info(f"Preparing command to set keyboard to {path}")
         return f"update-alternatives --set Phosh-OSK {path}"
-
-    def drop_orphan_override(self):
-        """Remove the Squeekboard override when Squeekboard is gone.
-
-        Squeekboard ships no systemd unit of its own, so starting it
-        needs an override in the user's own systemd directory. A user
-        unit shadows the one update-alternatives maintains, which is
-        where every other keyboard is started from, so an override left
-        behind by a Squeekboard that is no longer installed keeps the
-        chosen keyboard from ever starting.
-        """
-        if not os.path.exists(self.OSK_OVERRIDE):
-            return False
-        if self.check_squeekboard_installed():
-            return False
-        try:
-            logger.warning("Dropping Squeekboard OSK override left behind without Squeekboard.")
-            os.remove(self.OSK_OVERRIDE)
-            run_command("systemctl --user daemon-reload", check=False)
-            return True
-        except Exception as e:
-            logger.error(f"Failed to drop orphan OSK override: {e}")
-            return False
-
-    def configure_osk_service(self, keyboard_path):
-        """Creates or removes the Squeekboard user service override based on the selected keyboard."""
-        user_systemd_dir = os.path.join(HOME_DIR, ".config/systemd/user")
-        service_file = self.OSK_OVERRIDE
-
-        try:
-            if "squeekboard" in keyboard_path:
-                logger.info("Configuring Squeekboard user service override.")
-                os.makedirs(user_systemd_dir, exist_ok=True)
-                service_content = """[Unit]
-Description=Squeekboard On Screen Keyboard (User Override)
-PartOf=mobi.phosh.OSK.target
-After=mobi.phosh.OSK.target
-
-[Service]
-Type=simple
-ExecStart=/usr/bin/squeekboard
-Restart=on-failure
-RestartSec=1
-"""
-                with open(service_file, 'w') as f:
-                    f.write(service_content)
-                logger.info(f"Created {service_file}")
-            else:
-                if os.path.exists(service_file):
-                    logger.info("Removing Squeekboard user service override as a different keyboard is selected.")
-                    os.remove(service_file)
-        except Exception as e:
-            logger.error(f"Failed to configure OSK service: {e}")
 
     def install_finnish_layout(self):
         """Copies the custom Finnish layout to ~/.local/share/squeekboard."""
