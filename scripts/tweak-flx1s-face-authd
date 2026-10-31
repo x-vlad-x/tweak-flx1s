@@ -1,0 +1,339 @@
+#!/usr/bin/env python3
+# Copyright (C) 2026 alaraajavamma aki@urheiluaki.fi
+#
+# This program is free software: you can redistribute it and/or modify
+# it under the terms of the GNU General Public License as published by
+# the Free Software Foundation, either version 3 of the License, or
+# (at your option) any later version.
+#
+# This program is distributed in the hope that it will be useful,
+# but WITHOUT ANY WARRANTY; without even the implied warranty of
+# MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
+# GNU General Public License for more details.
+#
+# You should have received a copy of the GNU General Public License
+# along with this program.  If not, see <https://www.gnu.org/licenses/>.
+
+"""Performs face recognition on request, for PAM stacks that cannot.
+
+PAM runs inside a sandbox under polkit: polkit-agent-helper@.service sets
+DevicePolicy=strict with /dev/null as the only permitted device, so a PAM
+helper there cannot open the camera at all, however it is written. Unix
+sockets are permitted, which is how pam_biomd reaches biomd for fingerprints:
+the privileged hardware work happens in a service outside the sandbox and PAM
+only asks for a verdict. This is that service for faces.
+
+biomd runs the face models but never opens the camera; it waits for frames
+submitted to a Face agent, which is what biomd-session does for the
+lockscreen. This pumps those frames for an authentication prompt and hands
+the agent back afterwards so the lockscreen keeps working.
+
+Requests arrive on a systemd socket owned by root, are served one at a time,
+and are answered OK or FAIL. The service exits once it has been idle, so the
+camera and the models cost nothing between prompts.
+"""
+
+import glob
+import os
+import pwd
+import socket
+import struct
+import syslog
+import sys
+import time
+
+import gi
+
+gi.require_version("Gst", "1.0")
+from gi.repository import Gio, GLib, Gst
+
+BUS_NAME = "io.FuriOS.Biomd"
+FACE_PATH = "/io/FuriOS/Biomd/Face"
+FACE_IFACE = "io.FuriOS.Biomd.Face"
+AGENT_IFACE = "io.FuriOS.Biomd.Face.Agent"
+
+PIPELINE = ("droidcamsrc camera_device=1 mode=2 ! "
+            "queue max-size-buffers=1 leaky=downstream ! "
+            "video/x-raw, width=640, height=480 ! videoconvert ! "
+            "videoflip video-direction=auto ! video/x-raw, format=BGR ! "
+            "appsink name=appsink max-buffers=1 drop=true emit-signals=true sync=false")
+
+DROID_PLUGIN_GLOB = "/usr/lib/*/gstreamer-1.0/libgstdroid.so"
+REGISTRY_PATH = "/var/cache/tweak-flx1s/gst-registry.bin"
+
+CHANNELS = 3
+FORMAT_BGR = 0
+STATE_RECOGNIZED = 5
+TIMEOUT_SECONDS = 10
+CALL_TIMEOUT_MS = 5000
+
+OWNER_UID = 32011
+LISTEN_FD = 3
+IDLE_SECONDS = 60
+REQUEST_LIMIT = 64
+REGISTER_ATTEMPTS = 6
+REGISTER_RETRY_SECONDS = 0.3
+
+
+def log(message):
+    """Reports to the journal, where the service's output belongs."""
+    syslog.syslog(syslog.LOG_AUTH | syslog.LOG_INFO, message)
+
+
+def call(bus, path, iface, method, args=None, reply=None):
+    """Calls a biomd method and returns the unpacked reply, or None on error."""
+    try:
+        res = bus.call_sync(BUS_NAME, path, iface, method, args,
+                            GLib.VariantType(reply) if reply else None,
+                            Gio.DBusCallFlags.NONE, CALL_TIMEOUT_MS, None)
+        return res.unpack() if res else None
+    except GLib.Error as e:
+        log(f"{iface}.{method} failed: {e.message}")
+        return None
+
+
+def read_prop(bus, path, iface, name):
+    """Reads one property, returning None when it cannot be read."""
+    out = call(bus, path, "org.freedesktop.DBus.Properties", "Get",
+               GLib.Variant("(ss)", (iface, name)), "(v)")
+    return out[0] if out else None
+
+
+def ensure_camera_element():
+    """Makes sure droidcamsrc exists, loading its plugin by hand if it does not."""
+    if Gst.ElementFactory.find("droidcamsrc"):
+        return True
+
+    for path in glob.glob(DROID_PLUGIN_GLOB):
+        try:
+            if Gst.Plugin.load_file(path) and Gst.ElementFactory.find("droidcamsrc"):
+                log(f"loaded the droid plugin directly from {path}")
+                return True
+        except GLib.Error as e:
+            log(f"failed to load {path}: {e.message}")
+
+    log("droidcamsrc is unavailable")
+    return False
+
+
+def submit_frame(bus, agent_path, data, width, height):
+    """Submits one BGR frame over a memfd, returning whether it was accepted.
+
+    Width and height come from the negotiated caps, never from constants:
+    video-direction=auto rotates the camera's landscape frame to 480x640, and
+    a rotated frame described as 640x480 reaches biomd as sheared pixels that
+    hold no findable face.
+    """
+    fd = os.memfd_create("face-frame")
+    try:
+        os.write(fd, data)
+        os.lseek(fd, 0, os.SEEK_SET)
+        fd_list = Gio.UnixFDList.new_from_array([os.dup(fd)])
+        res, _ = bus.call_with_unix_fd_list_sync(
+            BUS_NAME, agent_path, AGENT_IFACE, "SubmitFrame",
+            GLib.Variant("(hiiiu)", (0, width, height, CHANNELS, FORMAT_BGR)),
+            GLib.VariantType("(b)"), Gio.DBusCallFlags.NONE,
+            CALL_TIMEOUT_MS, fd_list, None)
+        return res.unpack()[0]
+    except GLib.Error as e:
+        log(f"SubmitFrame failed: {e.message}")
+        return False
+    finally:
+        os.close(fd)
+
+
+def claim_recognition_agent(bus, agent_path):
+    """Registers our agent, waiting for whoever holds the registration first.
+
+    Only the registered agent may recognize. biomd-session holds it while the
+    lockscreen is up and releases it once the session is unlocked, so waiting
+    costs a moment where taking it by force would leave the lockscreen blind.
+    Displacing is the last resort, for a registration whose owner is gone.
+    """
+    for attempt in range(REGISTER_ATTEMPTS):
+        out = call(bus, FACE_PATH, FACE_IFACE, "RegisterRecognitionAgent",
+                   GLib.Variant("(o)", (agent_path,)), "(b)")
+        if out and out[0]:
+            return True
+        if attempt + 1 < REGISTER_ATTEMPTS:
+            time.sleep(REGISTER_RETRY_SECONDS)
+
+    log("registration still held, taking it over")
+    call(bus, FACE_PATH, FACE_IFACE, "UnregisterRecognitionAgent", None, "(b)")
+    out = call(bus, FACE_PATH, FACE_IFACE, "RegisterRecognitionAgent",
+               GLib.Variant("(o)", (agent_path,)), "(b)")
+    return bool(out and out[0])
+
+
+def pump_frames(bus, agent_path):
+    """Pumps camera frames until biomd recognizes the face or time runs out."""
+    pipeline = Gst.parse_launch(PIPELINE)
+    sink = pipeline.get_by_name("appsink")
+    loop = GLib.MainLoop()
+    result = {"recognized": False}
+
+    def on_state(conn, sender, path, iface, signal, params, user_data=None):
+        if params.unpack()[0] == STATE_RECOGNIZED:
+            result["recognized"] = True
+            loop.quit()
+
+    subscription = bus.signal_subscribe(
+        None, AGENT_IFACE, "RecognitionStateChanged", agent_path, None,
+        Gio.DBusSignalFlags.NONE, on_state, None)
+
+    def on_sample(_sink):
+        sample = _sink.emit("pull-sample")
+        if not sample:
+            return Gst.FlowReturn.OK
+        caps = sample.get_caps().get_structure(0)
+        ok, info = sample.get_buffer().map(Gst.MapFlags.READ)
+        if ok:
+            data = bytes(info.data)
+            sample.get_buffer().unmap(info)
+            submit_frame(bus, agent_path, data,
+                         caps.get_value("width"), caps.get_value("height"))
+        return Gst.FlowReturn.OK
+
+    sink.connect("new-sample", on_sample)
+    try:
+        if pipeline.set_state(Gst.State.PLAYING) == Gst.StateChangeReturn.FAILURE:
+            log("camera pipeline refused to start")
+            return False
+        GLib.timeout_add_seconds(TIMEOUT_SECONDS, lambda: (loop.quit(), False)[1])
+        loop.run()
+    finally:
+        pipeline.set_state(Gst.State.NULL)
+        bus.signal_unsubscribe(subscription)
+
+    return result["recognized"]
+
+
+def recognize_face():
+    """Runs one recognition attempt, returning OK or a FAIL reason."""
+    try:
+        bus = Gio.bus_get_sync(Gio.BusType.SYSTEM, None)
+    except GLib.Error as e:
+        log(f"cannot reach the system bus: {e.message}")
+        return "FAIL no-biomd"
+
+    if not read_prop(bus, FACE_PATH, FACE_IFACE, "FaceEnrolled"):
+        return "FAIL not-enrolled"
+
+    if not ensure_camera_element():
+        return "FAIL no-camera"
+
+    out = call(bus, FACE_PATH, FACE_IFACE, "CreateAgent", None, "(o)")
+    if not out:
+        return "FAIL no-agent"
+    agent_path = out[0]
+
+    try:
+        if not claim_recognition_agent(bus, agent_path):
+            return "FAIL agent-busy"
+        started = call(bus, agent_path, AGENT_IFACE, "StartRecognition", None, "(b)")
+        if not (started and started[0]):
+            return "FAIL not-started"
+        if pump_frames(bus, agent_path):
+            log("face recognized")
+            return "OK"
+        log(f"no match within {TIMEOUT_SECONDS}s")
+        return "FAIL no-match"
+    finally:
+        call(bus, agent_path, AGENT_IFACE, "Cancel", None, "(b)")
+        call(bus, FACE_PATH, FACE_IFACE, "UnregisterRecognitionAgent", None, "(b)")
+        call(bus, FACE_PATH, FACE_IFACE, "DestroyAgent",
+             GLib.Variant("(o)", (agent_path,)), "(b)")
+
+
+def is_root_peer(conn):
+    """Answers whether the connected peer is root.
+
+    A yes from here is an administrator credential, so it is answered only to
+    callers that already hold that privilege: the PAM stacks, which run as
+    root. The socket is root-only too; this is the check that does not depend
+    on the socket's mode being right.
+    """
+    creds = conn.getsockopt(socket.SOL_SOCKET, socket.SO_PEERCRED,
+                            struct.calcsize("3i"))
+    _, uid, _ = struct.unpack("3i", creds)
+    if uid != 0:
+        log(f"refusing a request from uid {uid}")
+        return False
+    return True
+
+
+def serve(conn):
+    """Answers one request, which is served to completion before the next."""
+    try:
+        conn.settimeout(TIMEOUT_SECONDS + 10)
+        if not is_root_peer(conn):
+            conn.sendall(b"FAIL not-root\n")
+            return
+
+        request = conn.recv(REQUEST_LIMIT).decode("utf-8", "replace").strip()
+        parts = request.split()
+        if len(parts) != 2 or parts[0] != "AUTH":
+            conn.sendall(b"FAIL bad-request\n")
+            return
+
+        if not is_owner(parts[1]):
+            conn.sendall(b"FAIL not-owner\n")
+            return
+
+        conn.sendall(recognize_face().encode() + b"\n")
+    except (OSError, UnicodeError) as e:
+        log(f"request failed: {e}")
+
+
+def is_owner(name):
+    """Answers whether this is the user the enrolled face belongs to.
+
+    biomd holds one enrolled face for the device owner, so authenticating any
+    other account with it would hand that account the owner's face.
+    """
+    try:
+        if pwd.getpwnam(name).pw_uid == OWNER_UID:
+            return True
+    except KeyError:
+        log(f"unknown user {name}")
+        return False
+    log(f"refusing: {name} is not the owner")
+    return False
+
+
+def listening_socket():
+    """Returns the socket systemd passed us, or None when started by hand."""
+    if os.environ.get("LISTEN_FDS") and os.environ.get("LISTEN_PID") == str(os.getpid()):
+        return socket.socket(fileno=LISTEN_FD, family=socket.AF_UNIX,
+                             type=socket.SOCK_STREAM)
+    log("no socket was passed; this service is socket activated")
+    return None
+
+
+def main():
+    syslog.openlog("tweak-flx1s-face-authd")
+    os.environ["GST_REGISTRY"] = REGISTRY_PATH
+    os.environ.setdefault("GST_REGISTRY_FORK", "no")
+    try:
+        os.makedirs(os.path.dirname(REGISTRY_PATH), exist_ok=True)
+    except OSError as e:
+        log(f"cannot create the registry directory: {e}")
+
+    Gst.init(None)
+
+    listener = listening_socket()
+    if not listener:
+        return 1
+
+    listener.settimeout(IDLE_SECONDS)
+    while True:
+        try:
+            conn, _ = listener.accept()
+        except socket.timeout:
+            return 0
+        with conn:
+            serve(conn)
+
+
+if __name__ == "__main__":
+    sys.exit(main())

@@ -2,3 +2,8 @@
 
 %:
 	dh $@ --with python3 --buildsystem=pybuild
+
+# The socket belongs to the face authentication feature, not to the package:
+# it is enabled when that is configured and must stay down otherwise.
+override_dh_installsystemd:
+	dh_installsystemd --no-enable --no-start --name=tweak-flx1s-face-auth

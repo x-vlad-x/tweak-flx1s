@@ -31,6 +31,7 @@ class PamManager:
     }
 
     FACE_PAM_FILE = "/etc/pam.d/face"
+    FACE_SOCKET_UNIT = "tweak-flx1s-face-auth.socket"
 
     FINGERPRINT = "biomd"
     FACE = "face"
@@ -180,7 +181,18 @@ password  optional  pam_gnome_keyring.so
             logger.error(f"Failed to update {self.FACE_PAM_FILE}: {e}")
             return f"Failed to update {self.FACE_PAM_FILE}: {e}"
 
+        self.set_face_socket_enabled(self.FACE in biometrics)
+
         return "Biometric authentication configured successfully."
+
+    def set_face_socket_enabled(self, enabled):
+        """Starts or stops the socket the face PAM module asks for a verdict on."""
+        action = "enable" if enabled else "disable"
+        try:
+            run_command(["systemctl", action, "--now", self.FACE_SOCKET_UNIT])
+            logger.info(f"{action}d {self.FACE_SOCKET_UNIT}")
+        except Exception as e:
+            logger.error(f"Failed to {action} {self.FACE_SOCKET_UNIT}: {e}")
 
     def restore_pam_backups(self):
         """Restores the stock PAM files, leaving no biometric configured."""
@@ -207,6 +219,8 @@ password  optional  pam_gnome_keyring.so
                 logger.info(f"Removed {self.FACE_PAM_FILE}")
         except Exception as e:
             logger.error(f"Failed to remove {self.FACE_PAM_FILE}: {e}")
+
+        self.set_face_socket_enabled(False)
 
         return "Biometric configuration removed (restored backups)."
 

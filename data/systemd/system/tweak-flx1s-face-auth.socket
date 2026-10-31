@@ -1,0 +1,12 @@
+[Unit]
+Description=Tweak-FLX1s face authentication socket
+Documentation=man:pam_exec(8)
+
+[Socket]
+ListenStream=/run/tweak-flx1s-face-auth.socket
+SocketMode=0600
+SocketUser=root
+SocketGroup=root
+
+[Install]
+WantedBy=sockets.target

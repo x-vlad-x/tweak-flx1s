@@ -1,0 +1,9 @@
+[Unit]
+Description=Tweak-FLX1s face authentication service
+Documentation=man:pam_exec(8)
+Requires=tweak-flx1s-face-auth.socket
+After=biomd.service
+
+[Service]
+Type=simple
+ExecStart=/usr/bin/tweak-flx1s-face-authd
