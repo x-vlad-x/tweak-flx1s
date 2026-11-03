@@ -59,6 +59,18 @@ if [ "$1" = "configure" ]; then
         export XDG_RUNTIME_DIR="/run/user/$USER_ID"
         if [ -d "$XDG_RUNTIME_DIR" ]; then
             runuser -u "$TARGET_USER" -- systemctl --user daemon-reload 2>/dev/null || true
+
+            # A reload re-reads unit files, it does not replace a running
+            # process, so an upgrade used to leave the old code running until
+            # the next reboot: 0.1.1 shipped the alarm fix to a service that
+            # went on spinning. Only what is already running is restarted,
+            # because starting or stopping a service is the app's decision.
+            for unit in tweak-flx1s-alarm tweak-flx1s-datamonitor tweak-flx1s-gestures; do
+                if runuser -u "$TARGET_USER" -- systemctl --user is-active --quiet "$unit.service" 2>/dev/null; then
+                    echo "Restarting $unit.service to pick up the new code"
+                    runuser -u "$TARGET_USER" -- systemctl --user restart "$unit.service" 2>/dev/null || true
+                fi
+            done
         fi
     fi
 fi

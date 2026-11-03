@@ -1,3 +1,11 @@
+tweak-flx1s (0.1.2) stable; urgency=medium
+
+  * Restart the services on upgrade. A reload does not replace a running
+    process, so 0.1.1 shipped the alarm fix to a monitor that kept spinning
+    until the next reboot.
+
+ -- Alaraajavamma <aki@urheiluaki.fi>  Tue, 04 Nov 2026 01:40:00 +0000
+
 tweak-flx1s (0.1.1) stable; urgency=medium
 
   * The alarm fix no longer burns a whole CPU core when its dbus-monitor gets
