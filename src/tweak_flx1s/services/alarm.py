@@ -13,11 +13,10 @@
 # You should have received a copy of the GNU General Public License
 # along with this program.  If not, see <https://www.gnu.org/licenses/>.
 
-import os
 import signal
 import gi
 from gi.repository import GLib, Gio
-from tweak_flx1s.utils import logger, run_command, get_default_sink_volume, set_sink_volume
+from tweak_flx1s.utils import logger, get_default_sink_volume, set_sink_volume
 
 # How long after the alarm fires the original volume is put back.
 VOLUME_RESTORE_DELAY_S = 120
@@ -146,19 +145,8 @@ class AlarmMonitor:
             self.lines_to_check = 5
 
     def _perform_action(self):
-        """Wakes up the screen and maximizes volume."""
+        """Maximizes volume for the duration of the alarm."""
         logger.info("Alarm clock event detected!")
-
-        try:
-            if os.path.exists("/sys/class/leds/lcd-backlight/brightness"):
-                with open("/sys/class/leds/lcd-backlight/brightness", "r") as f:
-                    brightness = int(f.read().strip())
-
-                if brightness == 0:
-                    logger.info("Screen is off, waking up/pressing power...")
-                    run_command("wtype -P XF86PowerOff", check=False)
-        except Exception as e:
-            logger.error(f"Error checking brightness: {e}")
 
         # Save the current volume once (a second alarm before the restore
         # fires must not overwrite the original with our forced max). Only
