@@ -16,7 +16,7 @@ import os
 
 APP_ID = "io.FuriOS.Tweak-FLX1s"
 APP_NAME = "Tweak-FLX1s"
-VERSION = "0.1.3"
+VERSION = "0.1.4"
 
 HOME_DIR = os.path.expanduser("~")
 CONFIG_DIR = os.path.join(HOME_DIR, ".config", "tweak-flx1s")
