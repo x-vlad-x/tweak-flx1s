@@ -14,10 +14,23 @@ if [ "$1" = "remove" ]; then
 
         echo "Cleaning up Tweak-FLX1s for user $TARGET_USER..."
 
-        echo "Cleaning up broken systemd user service symlinks..."
-        rm -f "$TARGET_HOME/.config/systemd/user/default.target.wants/tweak-flx1s-alarm.service"
-        rm -f "$TARGET_HOME/.config/systemd/user/default.target.wants/tweak-flx1s-gestures.service"
-        rm -f "$TARGET_HOME/.config/systemd/user/default.target.wants/tweak-flx1s-datamonitor.service"
+        echo "Cleaning up systemd user service symlinks..."
+        # Each unit is cleaned from the target it declares, and from the other
+        # one too: older builds enabled gestures and the data monitor under
+        # default.target, so a symlink from those still has to go.
+        for target in default.target graphical-session.target; do
+            rm -f "$TARGET_HOME/.config/systemd/user/$target.wants/tweak-flx1s-alarm.service"
+            rm -f "$TARGET_HOME/.config/systemd/user/$target.wants/tweak-flx1s-gestures.service"
+            rm -f "$TARGET_HOME/.config/systemd/user/$target.wants/tweak-flx1s-datamonitor.service"
+        done
+        rm -rf "$TARGET_HOME/.config/systemd/user/tweak-flx1s-gestures.service.d"
+
+        # Enablement that predates the package owning it lives outside the home.
+        rm -f /etc/systemd/user/default.target.wants/tweak-flx1s-alarm.service
+        rm -f /etc/systemd/user/default.target.wants/tweak-flx1s-gestures.service
+        rm -f /etc/systemd/user/default.target.wants/tweak-flx1s-datamonitor.service
+        rm -f /etc/systemd/user/default.target.wants/tweak-flx1s-guard.service
+        rm -f /etc/systemd/user/default.target.wants/tweak-flx1s-andromeda-contacts-sync.service
 
         if [ -d "$XDG_RUNTIME_DIR" ]; then
              runuser -u "$TARGET_USER" -- systemctl --user daemon-reload 2>/dev/null || true

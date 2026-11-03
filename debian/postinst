@@ -1,0 +1,66 @@
+#!/bin/bash
+# Copyright (C) 2026 Alaraajavamma <aki@urheiluaki.fi>
+# License: GPL-3.0-or-later
+
+set -e
+
+STALE_WANTS="/etc/systemd/user/default.target.wants"
+TARGET_USER="furios"
+
+if [ "$1" = "configure" ]; then
+    # Enablement symlinks under /etc were never owned by this package, and
+    # while one exists the switch in the app cannot turn its service off: a
+    # user-level disable cannot touch /etc, so systemctl keeps reporting the
+    # unit enabled and the session keeps starting it. Hand enablement back to
+    # the user, preserving whatever each service was set to.
+    want_alarm=no
+    for unit in tweak-flx1s-alarm tweak-flx1s-gestures tweak-flx1s-datamonitor \
+                tweak-flx1s-guard tweak-flx1s-andromeda-contacts-sync; do
+        if [ -L "$STALE_WANTS/$unit.service" ]; then
+            if [ "$unit" = "tweak-flx1s-alarm" ]; then
+                want_alarm=yes
+            fi
+            echo "Removing unmanaged enablement symlink for $unit.service"
+            rm -f "$STALE_WANTS/$unit.service"
+        fi
+    done
+
+    if id "$TARGET_USER" >/dev/null 2>&1; then
+        TARGET_HOME=$(getent passwd "$TARGET_USER" | cut -d: -f6)
+        USER_ID=$(id -u "$TARGET_USER")
+        USER_UNITS="$TARGET_HOME/.config/systemd/user"
+
+        enable_user_unit() {
+            unit="$1"
+            target="$2"
+            mkdir -p "$USER_UNITS/$target.wants"
+            ln -sf "/usr/lib/systemd/user/$unit" "$USER_UNITS/$target.wants/$unit"
+        }
+
+        # The alarm fix has no config file of its own: the app reads the unit
+        # state back as the setting, so an alarm that was on stays on.
+        if [ "$want_alarm" = "yes" ]; then
+            enable_user_unit tweak-flx1s-alarm.service default.target
+        fi
+
+        # Gestures and the data monitor do have a config, and it is what the
+        # user sees in the app, so it decides.
+        if grep -qs '"enabled"[[:space:]]*:[[:space:]]*true' \
+                "$TARGET_HOME/.config/tweak-flx1s/gestures.json"; then
+            enable_user_unit tweak-flx1s-gestures.service graphical-session.target
+        fi
+        if grep -qs '"enabled"[[:space:]]*:[[:space:]]*true' \
+                "$TARGET_HOME/.config/tweak-flx1s/datamonitor.json"; then
+            enable_user_unit tweak-flx1s-datamonitor.service default.target
+        fi
+
+        chown -R "$TARGET_USER:$TARGET_USER" "$USER_UNITS" 2>/dev/null || true
+
+        export XDG_RUNTIME_DIR="/run/user/$USER_ID"
+        if [ -d "$XDG_RUNTIME_DIR" ]; then
+            runuser -u "$TARGET_USER" -- systemctl --user daemon-reload 2>/dev/null || true
+        fi
+    fi
+fi
+
+#DEBHELPER#
