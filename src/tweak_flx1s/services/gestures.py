@@ -44,12 +44,9 @@ class GestureMonitor:
     def start(self):
         """Starts the lisgd process with configured gestures.
 
-        Exits nonzero when lisgd failed, so systemd's Restart=on-failure
-        actually restarts us: at boot this service can win the race
-        against the session environment import, and lisgd dies for the
-        missing WAYLAND_DISPLAY; a retry five seconds later finds the
-        session up. Exiting 0 on that path silently disabled gestures
-        for the whole session.
+        Exits nonzero when lisgd failed so systemd's Restart=on-failure
+        restarts us, because a lisgd that dies takes gestures down with it for
+        the rest of the session.
         """
         if not self.manager.config.get("enabled", False):
             logger.info("Gestures are disabled in config.")

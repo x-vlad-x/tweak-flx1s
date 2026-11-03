@@ -1,6 +1,12 @@
 [Unit]
 Description=Tweak-FLX1s Gesture Shortcuts
 After=graphical-session.target
+BindsTo=graphical-session.target
+PartOf=graphical-session.target
+# lisgd needs a compositor. Without this the unit still starts in a session
+# that has none and dies on the missing socket, which costs three failed
+# starts and three errors in the log before a retry happens to win.
+ConditionEnvironment=WAYLAND_DISPLAY
 
 [Service]
 ExecStart=/usr/bin/tweak-flx1s --monitor gestures
