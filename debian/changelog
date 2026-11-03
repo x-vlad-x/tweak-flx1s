@@ -1,3 +1,14 @@
+tweak-flx1s (0.1.3) stable; urgency=medium
+
+  * One owner for the service switches. On now means the unit is enabled and
+    the feature's own flag agrees, both written from what you clicked. Whether
+    the service happens to be running is no longer part of it, so a monitor
+    that exits because it has nothing to do stops flicking its own switch off
+    and overwriting the setting behind you.
+  * Turning a service off no longer gives up halfway when it was not running.
+
+ -- Alaraajavamma <aki@urheiluaki.fi>  Tue, 04 Nov 2026 01:50:00 +0000
+
 tweak-flx1s (0.1.2) stable; urgency=medium
 
   * Restart the services on upgrade. A reload does not replace a running
