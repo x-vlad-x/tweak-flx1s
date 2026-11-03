@@ -1,3 +1,17 @@
+tweak-flx1s (0.1.1) stable; urgency=medium
+
+  * The alarm fix no longer burns a whole CPU core when its dbus-monitor gets
+    killed. That was starving the session, which broke audio and killed the
+    alarm it was supposed to make loud.
+  * Dropped the power-key poke from the alarm. It pressed the key and never
+    let go, and waking the screen was never its job anyway.
+  * The switches in the app actually turn the services off. Enablement
+    symlinks left in /etc were out of reach of a user-level disable, so the
+    switch looked on, said off, and changed nothing.
+  * Face recognition moved out of the PAM sandbox.
+
+ -- Alaraajavamma <aki@urheiluaki.fi>  Tue, 04 Nov 2026 01:30:00 +0000
+
 tweak-flx1s (0.1.0) stable; urgency=medium
 
   * Renamed to Tweak-FLX1s.
