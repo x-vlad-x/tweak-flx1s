@@ -15,7 +15,6 @@
 
 import os
 import shutil
-import subprocess
 import gi
 import threading
 import glob
@@ -24,6 +23,7 @@ gi.require_version('Gtk', '4.0')
 gi.require_version('Adw', '1')
 from gi.repository import Gtk, Adw, GLib
 from tweak_flx1s.const import SERVICE_ALARM, SERVICE_GESTURES, SERVICE_DATAMONITOR, APP_NAME
+from tweak_flx1s.core.service_switch import ServiceSwitch
 from tweak_flx1s.utils import run_command, check_dependency, logger
 from tweak_flx1s.system.sounds import SoundManager
 from tweak_flx1s.gui.dialogs import ExecutionDialog
@@ -255,28 +255,14 @@ class TweaksPage(Adw.PreferencesPage):
 
     def _add_service_row(self, group, title, subtitle, service_name):
         row = Adw.SwitchRow(title=title, subtitle=subtitle)
+        row.switch = ServiceSwitch(service_name)
+        row.handler_id = None
+        row.set_active(row.switch.is_on())
 
-        is_running = self._is_service_active_and_enabled(service_name)
-        row.set_active(is_running)
-
-        handler_id = row.connect("notify::active", lambda r, p, s=service_name: GLib.idle_add(lambda: self._on_switch_toggled(r, p, s) or False))
-        row.handler_id = handler_id
+        row.handler_id = row.connect(
+            "notify::active",
+            lambda r, p: GLib.idle_add(lambda: self._on_switch_toggled(r) or False))
         group.add(row)
-
-    def _is_service_active_and_enabled(self, service, user_bus=True):
-        """Checks if a service is both enabled and active."""
-        try:
-            cmd_enabled = ["systemctl"]
-            cmd_active = ["systemctl"]
-            if user_bus:
-                cmd_enabled.append("--user")
-                cmd_active.append("--user")
-            cmd_enabled.extend(["is-enabled", "--quiet", service])
-            cmd_active.extend(["is-active", "--quiet", service])
-            return subprocess.call(cmd_enabled) == 0 and subprocess.call(cmd_active) == 0
-        except Exception as e:
-            logger.warning(f"Failed to check status for {service}: {e}")
-            return False
 
     def _sync_switch_state(self, row, state):
         if hasattr(row, "handler_id"):
@@ -286,30 +272,22 @@ class TweaksPage(Adw.PreferencesPage):
             row.handler_unblock(row.handler_id)
         row.set_sensitive(True)
 
+        # The switch has already written the config; this only redraws the
+        # rows that depend on it. Writing the config from an observed state is
+        # what used to let the two disagree.
         if row == getattr(self, "dm_switch", None):
-            self.dm.config.set("enabled", state)
             self._update_dm_ui_state()
 
-    def _on_switch_toggled(self, row, param, service):
-        should_be_active = row.get_active()
+    def _on_switch_toggled(self, row):
+        wanted_on = row.get_active()
 
         GLib.idle_add(lambda: row.set_sensitive(False))
 
         def run_tweak_service_toggle():
-            try:
-                if should_be_active:
-                    run_command(f"systemctl --user enable {service}")
-                    run_command("systemctl --user daemon-reload")
-                    run_command(f"systemctl --user start {service}")
-                else:
-                    run_command(f"systemctl --user stop {service}")
-                    run_command(f"systemctl --user disable {service}")
-                    run_command("systemctl --user daemon-reload")
-            except Exception as e:
-                logger.error(f"Failed to toggle service {service}: {e}")
-
-            is_ok = self._is_service_active_and_enabled(service)
-            GLib.idle_add(lambda: self._sync_switch_state(row, is_ok))
+            is_on, detail = row.switch.apply(wanted_on)
+            if is_on != wanted_on:
+                logger.error(f"{row.switch.unit} {detail}")
+            GLib.idle_add(lambda: self._sync_switch_state(row, is_on))
 
         threading.Thread(target=run_tweak_service_toggle, daemon=True).start()
 
@@ -338,6 +316,11 @@ class TweaksPage(Adw.PreferencesPage):
 
     def _build_datamonitor_section(self):
         self.dm = DataMonitor()
+        self.dm_switch_ctl = ServiceSwitch(
+            SERVICE_DATAMONITOR,
+            read_enabled=lambda: self.dm.config.get("enabled", False),
+            write_enabled=lambda state: self.dm.config.set("enabled", state),
+        )
         self._set_buttons = {}
         self._validation_errors = {}
 
@@ -370,15 +353,16 @@ class TweaksPage(Adw.PreferencesPage):
         self.dm_group.add(self.dm_switch)
 
         def load_initial_switch_state():
-            is_active = self._is_service_active_and_enabled(SERVICE_DATAMONITOR)
+            is_on = self.dm_switch_ctl.is_on()
             gsm_names = self.dm.list_gsm_connections()
             def apply_initial_state():
-                self._reconcile_dm_enabled_with_service(is_active)
-                self.dm_switch.set_active(is_active)
-                handler_id = self.dm_switch.connect("notify::active", lambda r, p: GLib.idle_add(lambda: self._on_dm_toggled(r) or False))
-                self.dm_switch.handler_id = handler_id
+                self.dm_switch.handler_id = None
+                self.dm_switch.set_active(is_on)
+                self.dm_switch.handler_id = self.dm_switch.connect(
+                    "notify::active",
+                    lambda r, p: GLib.idle_add(lambda: self._on_dm_toggled(r) or False))
                 self.dm_switch.set_sensitive(True)
-                self._build_apn_row(gsm_names, is_active)
+                self._build_apn_row(gsm_names, is_on)
                 self._update_dm_ui_state()
                 self._validate_all_inputs()
                 self._fetch_stats_on_demand()
@@ -690,49 +674,42 @@ class TweaksPage(Adw.PreferencesPage):
         else:
             self.status_banner.set_visible(False)
 
+    def _enforce_limits_before_start(self):
+        """Enforces a limit that is already exceeded while the unit is enabled
+        but not yet started, so this loop owns the alert and the daemon's first
+        check finds the work done rather than racing it."""
+        usage = self.dm.get_usage()
+        if not usage:
+            return
+
+        d_limit = self.dm.config.get("daily_limit_mb", 1000)
+        w_limit = self.dm.config.get("weekly_limit_mb", 5000)
+        m_limit = self.dm.config.get("monthly_limit_mb", 20000)
+
+        limit_exceeded = (usage["daily_mb"] >= d_limit or
+                          usage["weekly_mb"] >= w_limit or
+                          usage["monthly_mb"] >= m_limit)
+        if not limit_exceeded or self.dm.config.get("temporary_bypass", False):
+            return
+
+        if self.dm.config.get("action", "notify") == "disable":
+            logger.info("Limits exceeded on service start. Disabling connection.")
+            if self.dm.disable_connection():
+                GLib.idle_add(self._notify_restricted)
+
     def _on_dm_toggled(self, row):
-        active = row.get_active()
-        self.dm.config.set("enabled", active)
-        self._update_dm_ui_state()
+        wanted_on = row.get_active()
 
         GLib.idle_add(lambda: row.set_sensitive(False))
 
         def run_dm_service_toggle():
-            try:
-                if active:
-                    run_command(f"systemctl --user enable {SERVICE_DATAMONITOR}")
-                    run_command("systemctl --user daemon-reload")
-                    # Enforce + notify BEFORE starting the daemon so this GUI
-                    # path (reliable, running loop) owns the alert; the daemon's
-                    # first check then sees the link already down and stays
-                    # silent — no race between the two, no missed notification.
-                    usage = self.dm.get_usage()
-                    if usage:
-                        d_limit = self.dm.config.get("daily_limit_mb", 1000)
-                        w_limit = self.dm.config.get("weekly_limit_mb", 5000)
-                        m_limit = self.dm.config.get("monthly_limit_mb", 20000)
-                        
-                        limit_exceeded = (usage["daily_mb"] >= d_limit or
-                                          usage["weekly_mb"] >= w_limit or
-                                          usage["monthly_mb"] >= m_limit)
-                        if limit_exceeded:
-                            if not self.dm.config.get("temporary_bypass", False):
-                                action = self.dm.config.get("action", "notify")
-                                if action == "disable":
-                                    logger.info("Limits exceeded on service start. Disabling connection.")
-                                    if self.dm.disable_connection():
-                                        GLib.idle_add(self._notify_restricted)
-                    run_command(f"systemctl --user start {SERVICE_DATAMONITOR}")
-                else:
-                    run_command(f"systemctl --user stop {SERVICE_DATAMONITOR}")
-                    run_command(f"systemctl --user disable {SERVICE_DATAMONITOR}")
-                    run_command("systemctl --user daemon-reload")
-            except Exception as e:
-                logger.error(f"Failed to toggle service {SERVICE_DATAMONITOR}: {e}")
+            is_on, detail = self.dm_switch_ctl.apply(
+                wanted_on, before_start=self._enforce_limits_before_start)
+            if is_on != wanted_on:
+                logger.error(f"Data monitor {detail}")
 
-            is_ok = self._is_service_active_and_enabled(SERVICE_DATAMONITOR)
             def post_toggle():
-                self._sync_switch_state(row, is_ok)
+                self._sync_switch_state(row, is_on)
                 self._fetch_stats_on_demand()
             GLib.idle_add(post_toggle)
 
@@ -820,25 +797,6 @@ class TweaksPage(Adw.PreferencesPage):
                 logger.error(f"Failed to disable bypass: {e}")
                 GLib.idle_add(lambda: self.dm_group.set_sensitive(True))
         threading.Thread(target=run_disable_bypass, daemon=True).start()
-
-    def _reconcile_dm_enabled_with_service(self, is_active):
-        """Makes the config agree with the service before anything is drawn.
-
-        The switch shows whether the service is enabled and running, while
-        every row below it and the daemon's own enforcement gate read
-        config "enabled". Nothing kept the two in step across a restart, so
-        a service that came back on its own (Restart=on-failure) after a
-        failed start had written "enabled" false left the switch on, the
-        rows hidden and no limits enforced. The service is the state the
-        user can see, so it wins.
-        """
-        try:
-            self.dm.config.load()
-            if self.dm.config.get("enabled", False) != is_active:
-                logger.warning(f"Data monitor config disagreed with the service; adopting enabled={is_active}.")
-                self.dm.config.set("enabled", is_active)
-        except Exception as e:
-            logger.error(f"Failed to reconcile data monitor state: {e}")
 
     def _update_dm_ui_state(self):
         active = self.dm.config.get("enabled", False)

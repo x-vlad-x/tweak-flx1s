@@ -13,7 +13,6 @@
 # You should have received a copy of the GNU General Public License
 # along with this program.  If not, see <https://www.gnu.org/licenses/>.
 
-import subprocess
 import gi
 import threading
 gi.require_version('Gtk', '4.0')
@@ -24,8 +23,9 @@ from tweak_flx1s.actions.gestures import GesturesManager
 from tweak_flx1s.actions.buttons import PREDEFINED_ACTIONS
 from tweak_flx1s.gui.dialogs import ActionSelectionDialog
 from tweak_flx1s.gui.wizard import GestureWizard
-from tweak_flx1s.utils import logger, run_command, get_device_model
+from tweak_flx1s.utils import logger, get_device_model
 from tweak_flx1s.const import SERVICE_GESTURES
+from tweak_flx1s.core.service_switch import ServiceSwitch
 
 
 class GestureEditor(Adw.Window):
@@ -157,17 +157,24 @@ class GesturesPage(Adw.PreferencesPage):
         super().__init__(title="Gestures", icon_name="input-touchpad-symbolic", **kwargs)
         self.manager = GesturesManager()
         self.config = self.manager.config
+        self.switch = ServiceSwitch(
+            SERVICE_GESTURES,
+            read_enabled=lambda: self.config.get("enabled", False),
+            write_enabled=self._set_config_enabled,
+            prepare=self._write_device_override,
+            cleanup=self._remove_device_override,
+        )
 
         svc_group = Adw.PreferencesGroup(title="Service")
         self.add(svc_group)
 
         self.enable_row = Adw.SwitchRow(title="Enable Touch Gestures")
+        self.enable_row.handler_id = None
+        self.enable_row.set_active(self.switch.is_on())
 
-        is_running = self._is_service_active_and_enabled(SERVICE_GESTURES)
-        self.enable_row.set_active(is_running)
-
-        handler_id = self.enable_row.connect("notify::active", lambda r, p: GLib.idle_add(lambda: self._on_enable_toggled(r, p) or False))
-        self.enable_row.handler_id = handler_id
+        self.enable_row.handler_id = self.enable_row.connect(
+            "notify::active",
+            lambda r, p: GLib.idle_add(lambda: self._on_enable_toggled(r, p) or False))
         svc_group.add(self.enable_row)
 
         action_group = Adw.PreferencesGroup(title="Actions")
@@ -190,64 +197,48 @@ class GesturesPage(Adw.PreferencesPage):
 
         self._refresh_list()
 
-    def _is_service_active_and_enabled(self, service):
-        """Checks if a service is both enabled and active."""
-        try:
-            cmd_enabled = ["systemctl", "--user", "is-enabled", "--quiet", service]
-            cmd_active = ["systemctl", "--user", "is-active", "--quiet", service]
-            return subprocess.call(cmd_enabled) == 0 and subprocess.call(cmd_active) == 0
-        except Exception as e:
-            logger.warning(f"Failed to check status for {service}: {e}")
-            return False
+    def _write_device_override(self):
+        """lisgd needs the touch device by path, and the two phones number it
+        differently."""
+        model = get_device_model()
+        dev_path = "/dev/input/event3" if model == "FuriPhoneFLX1s" else "/dev/input/event2"
 
-    def _sync_switch_state(self, row, state):
-        if hasattr(row, "handler_id"):
-            row.handler_block(row.handler_id)
-        row.set_active(state)
-        if hasattr(row, "handler_id"):
-            row.handler_unblock(row.handler_id)
-        row.set_sensitive(True)
+        conf_dir = os.path.expanduser(f"~/.config/systemd/user/{SERVICE_GESTURES}.d")
+        os.makedirs(conf_dir, exist_ok=True)
+        with open(os.path.join(conf_dir, "device.conf"), "w") as f:
+            f.write(f"[Service]\nEnvironment=LISGD_INPUT_DEVICE={dev_path}\n")
 
+    def _remove_device_override(self):
+        conf_dir = os.path.expanduser(f"~/.config/systemd/user/{SERVICE_GESTURES}.d")
+        conf_file = os.path.join(conf_dir, "device.conf")
+        if os.path.exists(conf_file):
+            os.remove(conf_file)
+            if not os.listdir(conf_dir):
+                os.rmdir(conf_dir)
+
+    def _set_config_enabled(self, state):
         self.config["enabled"] = state
         self.manager.save_config(self.config)
 
+    def _show_switch_state(self, row, state):
+        """Shows what the switch now is without reporting it as a new toggle."""
+        if row.handler_id:
+            row.handler_block(row.handler_id)
+        row.set_active(state)
+        if row.handler_id:
+            row.handler_unblock(row.handler_id)
+        row.set_sensitive(True)
+
     def _on_enable_toggled(self, row, param):
-        should_be_active = row.get_active()
+        wanted_on = row.get_active()
 
         GLib.idle_add(lambda: row.set_sensitive(False))
 
         def run_gestures_service_toggle():
-            try:
-                if should_be_active:
-                    model = get_device_model()
-                    dev_path = "/dev/input/event3" if model == "FuriPhoneFLX1s" else "/dev/input/event2"
-
-                    conf_dir = os.path.expanduser(f"~/.config/systemd/user/{SERVICE_GESTURES}.d")
-                    os.makedirs(conf_dir, exist_ok=True)
-
-                    with open(os.path.join(conf_dir, "device.conf"), "w") as f:
-                        f.write(f"[Service]\nEnvironment=LISGD_INPUT_DEVICE={dev_path}\n")
-
-                    run_command(f"systemctl --user enable {SERVICE_GESTURES}")
-                    run_command("systemctl --user daemon-reload")
-                    run_command(f"systemctl --user start {SERVICE_GESTURES}")
-                else:
-                    run_command(f"systemctl --user stop {SERVICE_GESTURES}")
-                    run_command(f"systemctl --user disable {SERVICE_GESTURES}")
-                    run_command("systemctl --user daemon-reload")
-
-                    conf_dir = os.path.expanduser(f"~/.config/systemd/user/{SERVICE_GESTURES}.d")
-                    conf_file = os.path.join(conf_dir, "device.conf")
-                    if os.path.exists(conf_file):
-                        os.remove(conf_file)
-                        if not os.listdir(conf_dir):
-                            os.rmdir(conf_dir)
-
-            except Exception as e:
-                logger.error(f"Failed to toggle service {SERVICE_GESTURES}: {e}")
-
-            is_ok = self._is_service_active_and_enabled(SERVICE_GESTURES)
-            GLib.idle_add(lambda: self._sync_switch_state(row, is_ok))
+            is_on, detail = self.switch.apply(wanted_on)
+            if is_on != wanted_on:
+                logger.error(f"Gestures {detail}")
+            GLib.idle_add(lambda: self._show_switch_state(row, is_on))
 
         threading.Thread(target=run_gestures_service_toggle, daemon=True).start()
 
@@ -348,10 +339,4 @@ class GesturesPage(Adw.PreferencesPage):
         win.present()
 
     def _restart_service(self):
-        """Picks up an edited gesture list, but only while gestures are on:
-        restart starts a disabled unit, so editing a gesture with the feature
-        switched off used to leave the monitor running behind the switch."""
-        if not self.config.get("enabled", False):
-            return
-
-        run_command(f"systemctl --user daemon-reload && systemctl --user restart {SERVICE_GESTURES}", check=False)
+        self.switch.restart_if_on()
