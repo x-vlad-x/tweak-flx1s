@@ -348,4 +348,10 @@ class GesturesPage(Adw.PreferencesPage):
         win.present()
 
     def _restart_service(self):
+        """Picks up an edited gesture list, but only while gestures are on:
+        restart starts a disabled unit, so editing a gesture with the feature
+        switched off used to leave the monitor running behind the switch."""
+        if not self.config.get("enabled", False):
+            return
+
         run_command(f"systemctl --user daemon-reload && systemctl --user restart {SERVICE_GESTURES}", check=False)
