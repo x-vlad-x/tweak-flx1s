@@ -1,0 +1,90 @@
+name: Build upstream release
+
+# Builds the .deb of each new Tweak-FLX1s release from the owner's GitLab
+# repository and publishes it as a GitHub release; deb.xvlad.com imports it.
+on:
+  schedule:
+    - cron: "23 */6 * * *"
+  workflow_dispatch:
+    inputs:
+      ref:
+        description: "Upstream tag or commit to build (empty: the newest release in debian/changelog)"
+        required: false
+        default: ""
+
+permissions: {}
+
+concurrency:
+  group: release
+  cancel-in-progress: false
+
+env:
+  UPSTREAM: https://gitlab.com/Alaraajavamma/tweak-flx1s.git
+
+jobs:
+  check:
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+    outputs:
+      version: ${{ steps.find.outputs.version }}
+      commit: ${{ steps.find.outputs.commit }}
+      build: ${{ steps.find.outputs.build }}
+    steps:
+      - uses: actions/checkout@v4
+      - id: find
+        env:
+          GH_TOKEN: ${{ github.token }}
+          REF: ${{ inputs.ref }}
+        run: |
+          git clone --quiet "$UPSTREAM" upstream
+          read -r version commit < <(./find-release.sh upstream "$REF")
+          echo "version=$version" >> "$GITHUB_OUTPUT"
+          echo "commit=$commit" >> "$GITHUB_OUTPUT"
+          if gh release view "v$version" --repo "$GITHUB_REPOSITORY" > /dev/null 2>&1; then
+            echo "v$version is already published"
+            echo "build=false" >> "$GITHUB_OUTPUT"
+          else
+            echo "Building $version from $commit"
+            echo "build=true" >> "$GITHUB_OUTPUT"
+          fi
+
+  # Runs upstream build code, so it gets no write access.
+  build:
+    needs: check
+    if: needs.check.outputs.build == 'true'
+    runs-on: ubuntu-latest
+    container: debian:trixie
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@v4
+      - run: |
+          apt-get update -q && apt-get install -y -q --no-install-recommends ca-certificates git
+          git clone --quiet "$UPSTREAM" /tmp/upstream
+          ./build.sh /tmp/upstream "${{ needs.check.outputs.version }}" "${{ needs.check.outputs.commit }}" out
+      - uses: actions/upload-artifact@v4
+        with:
+          name: release
+          path: out/
+          if-no-files-found: error
+
+  release:
+    needs: [check, build]
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          name: release
+          path: out
+      - env:
+          GH_TOKEN: ${{ github.token }}
+          VERSION: ${{ needs.check.outputs.version }}
+        run: |
+          cd out
+          sha256sum --check SHA256SUMS
+          gh release create "v$VERSION" "tweak-flx1s_${VERSION}_all.deb" SHA256SUMS \
+            --repo "$GITHUB_REPOSITORY" --target "$GITHUB_SHA" \
+            --title "Tweak-FLX1s $VERSION" --notes-file notes.md
